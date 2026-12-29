@@ -924,16 +924,35 @@ simulate_seasons <- function(done, remaining, lg, n = SIM_N) {
 # only waits when a game has gone final since the last one. The seed is fixed:
 # everyone sees the same odds for the same standings.
 .sim_cache <- new.env(parent = emptyenv())
+SIM_CACHE_MAX <- 40
 cached_simulation <- function(done, remaining, lg) {
   key <- rlang::hash(list(done, remaining[c("Away", "Home", "Neutral", "Pick")], lg))
   if (is.null(.sim_cache[[key]])) {
-    if (length(ls(.sim_cache)) >= 40) rm(list = ls(.sim_cache), envir = .sim_cache)
+    # Full: drop the oldest set of picks. The no-picks run everyone sees goes last.
+    keys <- ls(.sim_cache)
+    if (length(keys) >= SIM_CACHE_MAX) {
+      age <- vapply(keys, function(k) .sim_cache[[k]]$time + if (.sim_cache[[k]]$picks) 0 else 1e12, 0)
+      rm(list = keys[which.min(age)], envir = .sim_cache)
+    }
     old <- if (exists(".Random.seed", globalenv())) get(".Random.seed", globalenv())
     set.seed(2026)
-    .sim_cache[[key]] <- simulate_seasons(done, remaining, lg)
+    .sim_cache[[key]] <- list(sim = simulate_seasons(done, remaining, lg),
+                              picks = any(!is.na(remaining$Pick)), time = as.numeric(Sys.time()))
     if (!is.null(old)) assign(".Random.seed", old, globalenv())
   }
-  .sim_cache[[key]]
+  .sim_cache[[key]]$sim
+}
+
+# Each new set of picks is about a second of work on the one R process every
+# visitor shares, so new sets are taken at most this often across everyone.
+# That leaves the process free most of the time however fast a button is hit.
+PICKS_COOLDOWN_SECS <- 4
+.pick_state <- new.env(parent = emptyenv())
+.pick_state$last <- -Inf
+claim_pick_run <- function(now = as.numeric(Sys.time())) {
+  if (now - .pick_state$last < PICKS_COOLDOWN_SECS) return(FALSE)
+  .pick_state$last <- now
+  TRUE
 }
 
 # TRUE per simulated season: did the club (row number i) get in / win its
@@ -2521,8 +2540,15 @@ server <- function(input, output, session) {
   observeEvent(input$apply_picks, {
     g <- pick_games(); req(g)
     ids <- pick_id(g$Away, g$Home)
-    p <- vapply(ids, function(id) { v <- input[[id]]; if (is.null(v)) "none" else v }, "")
-    picks(p[p != "none"])
+    # Inputs come from the browser: anything but the two real answers is no pick
+    p <- vapply(ids, function(id) { v <- input[[id]]; if (identical(v, "home") || identical(v, "away")) v else "none" }, "")
+    p <- p[p != "none"]
+    if (identical(p, picks())) return()
+    if (!claim_pick_run()) {
+      showNotification("Someone's picks were just run. Try again in a few seconds.", type = "warning", duration = 5)
+      return()
+    }
+    picks(p)
   })
   observeEvent(input$clear_picks, {
     g <- pick_games(); req(g)

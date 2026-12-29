@@ -14,7 +14,7 @@ results <- read.csv(file.path(here_dir, "fixtures/results.csv"))
 seeds   <- read.csv(file.path(here_dir, "fixtures/seeds.csv"))
 
 NOW <- as.POSIXct("2026-12-29 18:00:00", tz = "UTC")
-FAKE <- new.env(); FAKE$down <- FALSE; FAKE$calls <- character(0); FAKE$force <- NULL; FAKE$detail <- list()
+FAKE <- new.env(); FAKE$down <- FALSE; FAKE$calls <- character(0); FAKE$force <- NULL; FAKE$detail <- list(); FAKE$tick <- 0
 
 scoreboard <- function(week) {
   g <- results[results$season == 2026 & results$week == week, ]
@@ -48,7 +48,7 @@ standings <- function() {
   }))))
 }
 env <- new.env(parent = globalenv())
-env$Sys.time <- function() NOW
+env$Sys.time <- function() NOW + FAKE$tick
 env$Sys.Date <- function() as.Date(NOW)
 env$GET <- function(url, ...) {
   FAKE$calls <- c(FAKE$calls, url)
@@ -98,6 +98,13 @@ check("simulated seasons agree with seeding the same results from scratch", mean
 rem$Pick <- rep(c("home", "away"), length.out = nrow(rem))
 sim <- env$simulate_seasons(done, rem, lg, n = 20L)
 check("a picked game always goes to the pick", all(t(sim$home_win) == (rem$Pick == "home")))
+
+env$SIM_N <- 2L; env$SIM_CACHE_MAX <- 3; rm(list = ls(env$.sim_cache), envir = env$.sim_cache)
+rem$Pick <- NA_character_; invisible(env$cached_simulation(done, rem, lg)); base_key <- ls(env$.sim_cache)
+for (i in 1:5) { FAKE$tick <- i; rem$Pick[i] <- "home"; invisible(env$cached_simulation(done, rem, lg)) }
+check("a full cache drops old picks, never the no-picks run",
+      length(ls(env$.sim_cache)) == 3 && base_key %in% ls(env$.sim_cache))
+env$SIM_N <- 4000L; env$SIM_CACHE_MAX <- 40; FAKE$tick <- 0
 
 # ---- Live schedule -----------------------------------------------------------
 reset()
@@ -151,9 +158,13 @@ testServer(env$server, {
   check("the note counts the picks", grepl("With your 2 picks", output$scenario_note$html))
   g <- pick_games(); all <- setNames(as.list(rep("home", 32)), pick_id(g$Away, g$Home))
   do.call(session$setInputs, all); session$setInputs(apply_picks = 2)
+  check("a second set of picks straight away is turned down", length(picks()) == 2)
+  FAKE$tick <- 5; session$setInputs(apply_picks = 3)
   check("picking every game produces the bracket", grepl("The bracket your picks produce", output$scenario_bracket$html))
   session$setInputs(clear_picks = 1)
   check("Clear removes the picks", length(picks()) == 0)
+  FAKE$tick <- 10; session$setInputs(pick_DEN_NE = "bogus", pick_MIA_NE = c("home", "away")); session$setInputs(apply_picks = 4)
+  check("made-up pick values are ignored", length(picks()) == 30 && all(picks() %in% c("home", "away")))
 })
 reset(); FAKE$down <- TRUE
 testServer(env$server, {
