@@ -159,11 +159,11 @@ testServer(env$server, {
   g <- pick_games(); all <- setNames(as.list(rep("home", 32)), pick_id(g$Away, g$Home))
   do.call(session$setInputs, all); session$setInputs(apply_picks = 2)
   check("a second set of picks straight away is turned down", length(picks()) == 2)
-  FAKE$tick <- 5; session$setInputs(apply_picks = 3)
+  FAKE$tick <- 11; session$setInputs(apply_picks = 3)
   check("picking every game produces the bracket", grepl("The bracket your picks produce", output$scenario_bracket$html))
   session$setInputs(clear_picks = 1)
   check("Clear removes the picks", length(picks()) == 0)
-  FAKE$tick <- 10; session$setInputs(pick_DEN_NE = "bogus", pick_MIA_NE = c("home", "away")); session$setInputs(apply_picks = 4)
+  FAKE$tick <- 22; session$setInputs(pick_DEN_NE = "bogus", pick_MIA_NE = c("home", "away")); session$setInputs(apply_picks = 4)
   check("made-up pick values are ignored", length(picks()) == 30 && all(picks() %in% c("home", "away")))
 })
 reset(); FAKE$down <- TRUE

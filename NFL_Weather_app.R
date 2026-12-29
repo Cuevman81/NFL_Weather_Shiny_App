@@ -943,10 +943,10 @@ cached_simulation <- function(done, remaining, lg) {
   .sim_cache[[key]]$sim
 }
 
-# Each new set of picks is about a second of work on the one R process every
+# Each new set of picks is 3-4 seconds of work on shinyapps.io, on the one R process every
 # visitor shares, so new sets are taken at most this often across everyone.
 # That leaves the process free most of the time however fast a button is hit.
-PICKS_COOLDOWN_SECS <- 4
+PICKS_COOLDOWN_SECS <- 10
 .pick_state <- new.env(parent = emptyenv())
 .pick_state$last <- -Inf
 claim_pick_run <- function(now = as.numeric(Sys.time())) {
@@ -2545,7 +2545,7 @@ server <- function(input, output, session) {
     p <- p[p != "none"]
     if (identical(p, picks())) return()
     if (!claim_pick_run()) {
-      showNotification("Someone's picks were just run. Try again in a few seconds.", type = "warning", duration = 5)
+      showNotification("Someone's picks were just run. Try again in 10 seconds.", type = "warning", duration = 5)
       return()
     }
     picks(p)
