@@ -21,6 +21,34 @@ Sys.setenv(TZ = "America/New_York")
 
 
 # 2. LOAD SCHEDULE DATA ----
+
+# Adds each game's venue-local kickoff, date and label from game_datetime_et.
+# Works per timezone group (much faster than rowwise).
+localize_schedule <- function(df) {
+  bind_rows(lapply(split(df, df$TimeZone), function(grp) {
+    tz <- grp$TimeZone[1]
+    grp$game_datetime <- with_tz(grp$game_datetime_et, tzone = tz)
+    # The calendar date the game is played on IN ITS OWN TIMEZONE. bind_rows
+    # collapses the per-group tzone attribute below, after which as.Date() on
+    # game_datetime silently falls back to UTC and rolls night games to the next
+    # day. Computing it here, while tz is still correct, is the only safe point.
+    grp$game_date <- as.Date(format(grp$game_datetime, "%Y-%m-%d"))
+    grp$game_label <- paste0(
+      format(grp$game_datetime, "%b %d"), " - ",
+      grp$Away_Team, " @ ", grp$Home_Team, " (",
+      ifelse(grp$TimeTBD, "time TBD", format(grp$game_datetime, "%I:%M %p %Z")), ")"
+    )
+    grp
+  })) %>%
+    arrange(game_datetime)
+}
+
+# Kickoff in the venue's time, or the date alone while the time is unannounced
+kickoff_text <- function(game, date_fmt = "%B %d, %Y", sep = " - ") {
+  t <- with_tz(game$game_datetime, game$TimeZone)
+  paste0(format(t, date_fmt), sep, if (isTRUE(game$TimeTBD)) "time TBD" else format(t, "%I:%M %p %Z"))
+}
+
 tryCatch({
   # Load the detailed NFL schedule
   nfl_schedule <- read.csv(here::here("nfl_schedule_2026_detailed.csv"))
@@ -41,28 +69,22 @@ tryCatch({
     ) %>%
     filter(!is.na(game_datetime_et))
 
-  # Convert to local timezone per group (much faster than rowwise)
-  schedule_data <- bind_rows(lapply(split(schedule_data, schedule_data$TimeZone), function(grp) {
-    tz <- grp$TimeZone[1]
-    grp$game_datetime <- with_tz(grp$game_datetime_et, tzone = tz)
-    # The calendar date the game is played on IN ITS OWN TIMEZONE. bind_rows
-    # collapses the per-group tzone attribute below, after which as.Date() on
-    # game_datetime silently falls back to UTC and rolls night games to the next
-    # day. Computing it here, while tz is still correct, is the only safe point.
-    grp$game_date <- as.Date(format(grp$game_datetime, "%Y-%m-%d"))
-    grp$game_label <- paste0(
-      format(grp$game_datetime, "%b %d"), " - ",
-      grp$Away_Team, " @ ", grp$Home_Team, " (",
-      format(grp$game_datetime, "%I:%M %p %Z"), ")"
-    )
-    grp
-  })) %>%
-    arrange(game_datetime)
+  # The league announces Week 18 kickoffs about a week out; until then the CSV
+  # carries a 1 PM placeholder and no network.
+  schedule_data$TimeTBD <- schedule_data$Network == "TBD"
+  schedule_data <- localize_schedule(schedule_data)
 
   # First date that still has games. Used as the date picker's default so the
   # app never opens on an empty day during the offseason.
   upcoming <- schedule_data$game_date[schedule_data$game_datetime >= Sys.time()]
   next_game_date <- if (length(upcoming) > 0) min(upcoming) else Sys.Date()
+
+  # Stadium the app opens on: wherever the next game is. A fixed default goes
+  # blank as soon as that team has played its last home game.
+  next_stadium <- function(schedule) {
+    left <- schedule[schedule$game_datetime >= Sys.time() - GAME_WINDOW_SECS, ]
+    if (nrow(left) > 0) left$Stadium[which.min(left$game_datetime)] else schedule$Stadium[nrow(schedule)]
+  }
 
 }, error = function(e) {
   stop(paste("Error processing schedule data:", conditionMessage(e)))
@@ -151,7 +173,7 @@ STATUS_COLORS  <- c(GREEN = "#28a745", YELLOW = "#ffc107", RED = "#dc3545",
                     DOME = "#6f42c1", TBD = "#6c757d")
 NETWORK_COLORS <- c(CBS = "#1f77b4", FOX = "#d62728", NBC = "#ff7f0e",
                     ESPN = "#9467bd", `Prime Video` = "#17becf",
-                    Netflix = "#e377c2", `NFL Network` = "#2ca02c", TBD = "#7f7f7f")
+                    Netflix = "#e377c2", `NFL Network` = "#2ca02c", Peacock = "#bcbd22", TBD = "#7f7f7f")
 
 pick_color <- function(key, palette) {
   out <- unname(palette[as.character(key)])
@@ -519,6 +541,8 @@ get_current_observations <- function(station_code) {
     latest
   }, error = function(e) {
     message(paste("ASOS error for station", station_code, ":", e$message))
+    # Remember the failure too, or every render waits out the timeout again
+    .nws_cache[[cache_key]] <- list(time = Sys.time(), data = NULL)
     return(NULL)
   })
 }
@@ -548,10 +572,15 @@ find_period_for_time <- function(forecast, target_time) {
 ESPN_ABBR <- c(LAR = "LA", WSH = "WAS")
 to_app_abbr <- function(x) { y <- ESPN_ABBR[x]; unname(ifelse(is.na(y), x, y)) }
 
+# A failed call is remembered this long, so an ESPN outage costs one timeout
+# rather than one per table per render.
+ESPN_FAILURE_TTL_MIN <- 1
+
 .espn_get <- function(url, cache_key, ttl_min) {
   cached <- .nws_cache[[cache_key]]
   if (!is.null(cached) &&
-      as.numeric(difftime(Sys.time(), cached$time, units = "mins")) < ttl_min) {
+      as.numeric(difftime(Sys.time(), cached$time, units = "mins")) <
+        if (is.null(cached$data)) ESPN_FAILURE_TTL_MIN else ttl_min) {
     return(cached$data)
   }
   out <- tryCatch({
@@ -562,7 +591,7 @@ to_app_abbr <- function(x) { y <- ESPN_ABBR[x]; unname(ifelse(is.na(y), x, y)) }
     message("ESPN error: ", conditionMessage(e))
     NULL
   })
-  if (!is.null(out)) .nws_cache[[cache_key]] <- list(time = Sys.time(), data = out)
+  .nws_cache[[cache_key]] <- list(time = Sys.time(), data = out)
   out
 }
 
@@ -626,15 +655,68 @@ fetch_espn_scoreboard <- function(week) {
     side <- function(which) Filter(function(c) c$homeAway == which, cp$competitors)[[1]]
     home <- side("home"); away <- side("away")
     rec  <- function(c) if (length(c$records)) c$records[[1]]$summary else NA_character_
+    type <- cp$status$type
+    nets <- unlist(lapply(cp$broadcasts, function(b) b$names))
     data.frame(
       Away = to_app_abbr(away$team$abbreviation), Home = to_app_abbr(home$team$abbreviation),
       AwayScore = suppressWarnings(as.integer(away$score)),
       HomeScore = suppressWarnings(as.integer(home$score)),
       AwayRecord = rec(away), HomeRecord = rec(home),
-      StatusName = cp$status$type$name, StatusDetail = cp$status$type$detail,
-      Completed = isTRUE(cp$status$type$completed),
+      StatusName = type$name, StatusDetail = type$detail,
+      Completed = isTRUE(type$completed),
+      # "in" also covers halftime, end of quarter and delays, which have status
+      # names of their own
+      Live = identical(type$state, "in") || type$name == "STATUS_IN_PROGRESS",
+      Cancelled = type$name %in% c("STATUS_CANCELED", "STATUS_FORFEIT"),
+      Kickoff = if (is.null(ev$date)) .POSIXct(NA_real_, "UTC") else ymd_hm(ev$date, tz = "UTC", quiet = TRUE),
+      TimeSet = isTRUE(cp$timeValid),
+      Neutral = isTRUE(cp$neutralSite),
+      Network = if (length(nets)) nets[1] else NA_character_,
       stringsAsFactors = FALSE)
   }))
+}
+
+# Every game of the season. A week whose games are all final can't change, so it
+# is kept for the life of the process; only weeks still being played are asked
+# for again. NULL if any week can't be had: half a season would seed wrongly.
+.final_weeks <- new.env(parent = emptyenv())
+fetch_season_games <- function(weeks, progress = function(f) NULL) {
+  out <- list()
+  for (w in weeks) {
+    key <- as.character(w)
+    sb <- .final_weeks[[key]]
+    if (is.null(sb)) {
+      sb <- fetch_espn_scoreboard(w)
+      if (is.null(sb)) return(NULL)
+      sb$Week <- w
+      if (all(sb$Completed | sb$Cancelled)) .final_weeks[[key]] <- sb
+    }
+    out[[key]] <- sb
+    progress(length(out) / length(weeks))
+  }
+  bind_rows(out)
+}
+
+# The league moves games late in the season (Saturday doubleheaders, Sunday
+# night flexes, all of Week 18), and a wrong kickoff means the wrong forecast.
+# This lays ESPN's times and networks over the CSV for this week and the next
+# two. If ESPN is down, or hasn't set a time, the CSV row stands.
+ESPN_NETWORK <- c(Fox = "FOX", `NFL Net` = "NFL Network", ABC = "ESPN")
+live_schedule <- function(schedule) {
+  left <- schedule$Week[schedule$game_datetime >= Sys.time() - GAME_WINDOW_SECS]
+  if (!length(left)) return(schedule)
+  sb <- bind_rows(lapply(intersect(min(left) + 0:2, schedule$Week), fetch_espn_scoreboard))
+  if (!nrow(sb)) return(schedule)
+  i <- match(paste(schedule$Away_Team, schedule$Home_Team), paste(sb$Away, sb$Home))
+  use <- !is.na(i) & sb$TimeSet[i] & !is.na(sb$Kickoff[i])
+  if (!any(use)) return(schedule)
+  i <- i[use]
+  schedule$game_datetime_et[use] <- with_tz(sb$Kickoff[i], "America/New_York")
+  schedule$TimeTBD[use] <- FALSE
+  net <- sb$Network[i]
+  net <- ifelse(net %in% names(ESPN_NETWORK), ESPN_NETWORK[net], net)
+  schedule$Network[use] <- ifelse(is.na(net), schedule$Network[use], net)
+  localize_schedule(schedule)
 }
 
 # "24-17 Final", "7-3 Q2 8:41", or "" for a game that hasn't kicked off.
@@ -642,6 +724,231 @@ score_label <- function(sb_row) {
   if (is.null(sb_row) || nrow(sb_row) == 0 || sb_row$StatusName[1] == "STATUS_SCHEDULED") return("")
   paste0(sb_row$AwayScore[1], "-", sb_row$HomeScore[1], " ",
          if (isTRUE(sb_row$Completed[1])) "Final" else sb_row$StatusDetail[1])
+}
+
+# ---- Playoff scenarios: NFL tiebreakers and season simulation ----------------
+# ESPN publishes seeds for the standings as they are, not for "what if", so the
+# scenarios need their own seeding. This is the NFL's published tiebreaking
+# procedure. It reproduces ESPN's seeds for every playoff team of 2020-2025
+# (tests/playoff_tests.R). The Playoff Picture still uses ESPN's own.
+#
+# A season is `st`: team-by-team matrices of wins (W) and ties (T), row beating
+# column, the net points (M), and points for / against. Teams are row numbers.
+
+# Best value wins the step; NaN is a 0-for-0 record, which counts as 0.
+.best <- function(v) { v[is.nan(v)] <- 0; v > max(v) - 1e-9 }
+
+# Rank by points scored plus rank by points allowed, among `pool`; negated so
+# that, like every other step, bigger is better.
+.points_rank <- function(tm, st, pool) {
+  r <- rank(-st$PF[pool], ties.method = "min") + rank(st$PA[pool], ties.method = "min")
+  -r[match(tm, pool)]
+}
+
+.pct_vs <- function(tm, opp, st) {
+  rowSums(st$P[tm, opp, drop = FALSE]) / rowSums(st$N[tm, opp, drop = FALSE])
+}
+# Opponents every tied club has played
+.common_opp <- function(tm, st) which(colSums(st$N[tm, , drop = FALSE] > 0) == length(tm))
+# Combined record of the clubs beaten (victory) or played (schedule)
+.strength <- function(tm, st, played) {
+  w <- if (played) st$N[tm, , drop = FALSE] else st$W[tm, , drop = FALSE]
+  as.vector(w %*% st$pts) / as.vector(w %*% st$games)
+}
+
+# Runs the steps in order. When one eliminates a club, the procedure starts over
+# with those left, as the rules require. A tie nothing breaks is a coin toss in
+# the rules; here the first club listed gets it, so results are repeatable.
+.run_steps <- function(tm, steps) {
+  while (length(tm) > 1) {
+    cut <- FALSE
+    for (step in steps) {
+      keep <- step(tm)
+      if (!all(keep)) { tm <- tm[keep]; cut <- TRUE; break }
+    }
+    if (!cut) return(tm[1])
+  }
+  tm
+}
+
+break_division_tie <- function(tm, st, lg) {
+  if (length(tm) == 1) return(tm)
+  same_div  <- which(lg$div == lg$div[tm[1]])
+  same_conf <- which(lg$conf == lg$conf[tm[1]])
+  .run_steps(tm, list(
+    function(x) .best(.pct_vs(x, x, st)),
+    function(x) .best(.pct_vs(x, same_div, st)),
+    function(x) .best(.pct_vs(x, .common_opp(x, st), st)),
+    function(x) .best(.pct_vs(x, same_conf, st)),
+    function(x) .best(.strength(x, st, played = FALSE)),
+    function(x) .best(.strength(x, st, played = TRUE)),
+    function(x) .best(.points_rank(x, st, same_conf)),
+    function(x) .best(.points_rank(x, st, seq_along(lg$div))),
+    function(x) .best(rowSums(st$M[x, .common_opp(x, st), drop = FALSE])),
+    function(x) .best(rowSums(st$M[x, , drop = FALSE]))
+  ))
+}
+
+break_wildcard_tie <- function(tm, st, lg) {
+  if (length(tm) == 1) return(tm)
+  # Only the best club from each division goes into a wild-card tiebreak
+  dv <- lg$div[tm]
+  if (anyDuplicated(dv)) {
+    tm <- vapply(unique(dv), function(d) break_division_tie(tm[dv == d], st, lg), 1L)
+    if (length(tm) == 1) return(tm)
+  }
+  same_conf <- which(lg$conf == lg$conf[tm[1]])
+  .run_steps(tm, list(
+    # Head-to-head: with three or more clubs, only a clean sweep counts
+    function(x) {
+      if (length(x) == 2) {
+        if (st$N[x[1], x[2]] == 0) return(c(TRUE, TRUE))
+        return(.best(.pct_vs(x, x, st)))
+      }
+      w <- st$W[x, x]; n <- length(x)
+      beat <- w > 0 & t(w) == 0 & st$T[x, x] == 0
+      swept <- rowSums(beat) == n - 1
+      if (any(swept)) return(swept)
+      colSums(beat) < n - 1
+    },
+    function(x) .best(.pct_vs(x, same_conf, st)),
+    function(x) {  # common games, if every club has played at least four
+      opp <- .common_opp(x, st)
+      if (!length(opp) || any(rowSums(st$N[x, opp, drop = FALSE]) < 4)) return(rep(TRUE, length(x)))
+      .best(.pct_vs(x, opp, st))
+    },
+    function(x) .best(.strength(x, st, played = FALSE)),
+    function(x) .best(.strength(x, st, played = TRUE)),
+    function(x) .best(.points_rank(x, st, same_conf)),
+    function(x) .best(.points_rank(x, st, seq_along(lg$div))),
+    function(x) .best(rowSums(st$M[x, same_conf, drop = FALSE])),
+    function(x) .best(rowSums(st$M[x, , drop = FALSE]))
+  ))
+}
+
+# Fill in what the tiebreakers read off the W / T matrices
+finish_state <- function(st) {
+  st$P <- st$W + st$T / 2
+  st$N <- st$W + t(st$W) + st$T
+  st$pts <- rowSums(st$P); st$games <- rowSums(st$N)
+  st$pct <- ifelse(st$games > 0, st$pts / st$games, 0)
+  st
+}
+
+# Seeds 1..n of one conference: division winners first, then everyone else
+seed_conference <- function(st, lg, conf, n = 7L) {
+  pick <- function(pool, breaker) {
+    tied <- pool[st$pct[pool] > max(st$pct[pool]) - 1e-9]
+    breaker(tied, st, lg)
+  }
+  tm <- which(lg$conf == conf)
+  winners <- vapply(split(tm, lg$div[tm]), pick, 1L, breaker = break_division_tie)
+  take <- function(pool, k) {
+    out <- integer(0)
+    while (length(out) < k && length(pool)) {
+      nxt <- pick(pool, break_wildcard_tie)
+      out <- c(out, nxt); pool <- pool[pool != nxt]
+    }
+    out
+  }
+  c(take(unname(winners), 4L), take(setdiff(tm, winners), n - 4L))
+}
+
+# League table (lg) + finished games -> season state. `games` has Away, Home,
+# AwayScore, HomeScore.
+season_state <- function(games, lg) {
+  k <- length(lg$team); z <- matrix(0, k, k)
+  h <- match(games$Home, lg$team); a <- match(games$Away, lg$team)
+  m <- games$HomeScore - games$AwayScore
+  st <- list(W = z, T = z, M = z)
+  # (home, away) is unique in a season, so plain indexed assignment is safe
+  put <- function(i, j, v) { x <- z; x[cbind(i, j)] <- v; x }
+  st$W <- put(h, a, m > 0) + t(put(h, a, m < 0))
+  tie <- put(h, a, m == 0); st$T <- tie + t(tie)
+  net <- put(h, a, m); st$M <- net - t(net)
+  sum_by <- function(v, i) as.vector(tapply(v, factor(i, levels = seq_len(k)), sum, default = 0))
+  st$PF <- sum_by(games$HomeScore, h) + sum_by(games$AwayScore, a)
+  st$PA <- sum_by(games$AwayScore, h) + sum_by(games$HomeScore, a)
+  finish_state(st)
+}
+
+# Win-probability model, fitted on 2015-2025: a club is worth its season point
+# margin over (games + 6), home field is worth 2 points, and results scatter
+# around that by 13.25. On the 2023-2025 games it was not fitted on, a version of
+# it scored a Brier of 0.214 (a coin flip is 0.250, the closing line 0.203).
+SIM_HOME_EDGE <- 2
+SIM_SHRINK    <- 6
+SIM_SD        <- 13.25
+SIM_N         <- 4000L
+
+# Plays out `remaining` (Away, Home, Neutral, Pick = "away" / "home" / NA) n
+# times on top of the finished games. Returns each conference's seeds 1-7 per
+# simulated season (team row numbers) and who won each game. A picked game
+# always goes to the pick; ties are not simulated.
+simulate_seasons <- function(done, remaining, lg, n = SIM_N) {
+  base <- season_state(done, lg)
+  k <- length(lg$team); g <- nrow(remaining)
+  h <- match(remaining$Home, lg$team); a <- match(remaining$Away, lg$team)
+  if (g == 0) n <- 1L
+
+  strength <- rowSums(base$M) / (base$games + SIM_SHRINK)
+  edge <- strength[h] - strength[a] + ifelse(remaining$Neutral, 0, SIM_HOME_EDGE)
+  margin <- matrix(round(rnorm(n * g, rep(edge, each = n), SIM_SD)), n, g)
+  margin[margin == 0] <- 1
+  for (j in which(!is.na(remaining$Pick))) {
+    margin[, j] <- abs(margin[, j]) * if (remaining$Pick[j] == "home") 1 else -1
+  }
+
+  # Everything that is just a sum is done for all seasons at once
+  side <- matrix(0, g, k)
+  side[cbind(seq_len(g), h)] <- 1; side[cbind(seq_len(g), a)] <- -1
+  net    <- margin %*% side
+  played <- colSums(abs(side))
+  ha <- (a - 1L) * k + h; ah <- (h - 1L) * k + a
+
+  out <- list(AFC = matrix(0L, n, 7), NFC = matrix(0L, n, 7), home_win = margin > 0)
+  for (i in seq_len(n)) {
+    st <- base; m <- margin[i, ]; hw <- m > 0
+    st$W[ha] <- st$W[ha] + hw; st$W[ah] <- st$W[ah] + !hw
+    st$M[ha] <- st$M[ha] + m;  st$M[ah] <- st$M[ah] - m
+    st$PF <- base$PF + 22.5 * played + net[i, ] / 2
+    st$PA <- base$PA + 22.5 * played - net[i, ] / 2
+    st <- finish_state(st)
+    out$AFC[i, ] <- seed_conference(st, lg, "AFC")
+    out$NFC[i, ] <- seed_conference(st, lg, "NFC")
+  }
+  out
+}
+
+# Simulations are kept by the results and picks they started from, so a visitor
+# only waits when a game has gone final since the last one. The seed is fixed:
+# everyone sees the same odds for the same standings.
+.sim_cache <- new.env(parent = emptyenv())
+cached_simulation <- function(done, remaining, lg) {
+  key <- rlang::hash(list(done, remaining[c("Away", "Home", "Neutral", "Pick")], lg))
+  if (is.null(.sim_cache[[key]])) {
+    if (length(ls(.sim_cache)) >= 40) rm(list = ls(.sim_cache), envir = .sim_cache)
+    old <- if (exists(".Random.seed", globalenv())) get(".Random.seed", globalenv())
+    set.seed(2026)
+    .sim_cache[[key]] <- simulate_seasons(done, remaining, lg)
+    if (!is.null(old)) assign(".Random.seed", old, globalenv())
+  }
+  .sim_cache[[key]]
+}
+
+# TRUE per simulated season: did the club (row number i) get in / win its
+# division / take the top seed
+sim_reached <- function(sim, lg, i, goal = c("playoffs", "division", "top")) {
+  s <- sim[[lg$conf[i]]]
+  s <- switch(match.arg(goal), playoffs = s, division = s[, 1:4, drop = FALSE], top = s[, 1, drop = FALSE])
+  rowSums(s == i) > 0
+}
+
+# A simulation cannot prove a certainty, so all-of-them and none-of-them read as
+# ">99%" and "<1%". Clinched and eliminated come from ESPN, not from here.
+fmt_odds <- function(p) {
+  if (length(p) != 1 || is.na(p)) return("—")
+  if (p > 0.99) ">99%" else if (p < 0.01) "<1%" else paste0(round(100 * p), "%")
 }
 
 # Converts NWS compass direction string ("SW", "NNE", etc.) to degrees (0-359)
@@ -692,7 +999,7 @@ ui <- dashboardPage(
       selectInput("selected_stadium",
                   "Select Stadium:",
                   choices = stadium_choices,
-                  selected = stadium_choices[1]),
+                  selected = next_stadium(schedule_data)),
       uiOutput("stadium_games_selector")
     ),
     
@@ -732,7 +1039,8 @@ ui <- dashboardPage(
     # Manual refresh for live weather (clears the 10-min NWS cache and re-pulls)
     div(style = "padding: 5px 15px;",
         actionButton("refresh_weather", "Refresh Weather & Scores",
-                     icon = icon("sync"), class = "btn-block")),
+                     icon = icon("sync"), class = "btn-block",
+                     style = "margin: 6px 0;")),
     div(style = "padding: 0 15px 5px; font-size: 0.8em; color: #aaa;",
         textOutput("weather_last_updated")),
 
@@ -946,6 +1254,36 @@ ui <- dashboardPage(
                          )
                 ),
 
+                tabPanel("Playoff Scenarios",
+                         br(),
+                         fluidRow(
+                           box(width = 12, title = "Playoff Odds", status = "success", solidHeader = TRUE,
+                               radioButtons("scenario_conf", NULL, choices = c("AFC", "NFC"), inline = TRUE),
+                               uiOutput("scenario_note"),
+                               uiOutput("scenario_odds") %>% withSpinner(type = 6, color = "#004085"),
+                               p(style = "color:#888; font-size:0.85em; margin-top:10px;",
+                                 "Simulated, not a betting line. Each game is weighed by season point margin and home field; ",
+                                 "injuries and teams resting starters are not considered, and ties are not simulated. ",
+                                 "Seeding follows the NFL tiebreakers. Clinched and eliminated come from ESPN."))
+                         ),
+                         fluidRow(
+                           box(width = 12, title = "What a Team Needs", status = "info", solidHeader = TRUE,
+                               selectInput("scenario_team", "Team:", choices = NULL, width = "300px"),
+                               uiOutput("scenario_team_detail"))
+                         ),
+                         fluidRow(
+                           box(width = 12, title = "Pick the Winners", status = "warning", solidHeader = TRUE,
+                               p("Choose winners, then update the odds. \"Any\" leaves a game to the simulation."),
+                               uiOutput("scenario_picks"),
+                               actionButton("apply_picks", "Update odds with my picks", class = "btn-primary"),
+                               actionButton("clear_picks", "Clear picks"))
+                         ),
+                         fluidRow(
+                           box(width = 12, title = "Wild Card Round", status = "primary", solidHeader = TRUE,
+                               uiOutput("scenario_bracket"))
+                         )
+                ),
+
                 tabPanel("Game Map",
                          br(),
                          fluidRow(
@@ -974,6 +1312,17 @@ ui <- dashboardPage(
 
 # 6. DEFINE SERVER LOGIC ----
 server <- function(input, output, session) {
+
+  # This session's schedule, with ESPN's current kickoff times over the CSV
+  schedule_data <- live_schedule(schedule_data)
+
+  # The page's own defaults were set when the process started, which can be days
+  # ago, and before the line above.
+  if (next_stadium(schedule_data) != isolate(input$selected_stadium) %||% "") {
+    updateSelectInput(session, "selected_stadium", selected = next_stadium(schedule_data))
+  }
+  upcoming <- schedule_data$game_date[schedule_data$game_datetime >= Sys.time()]
+  if (length(upcoming) > 0) updateDateInput(session, "selected_date", value = min(upcoming), min = Sys.Date())
 
   # Manual weather refresh: clears the shared NWS cache (at most once a minute
   # across all visitors, see clear_shared_cache) and re-triggers every weather
@@ -1146,7 +1495,15 @@ server <- function(input, output, session) {
     if (!is.null(selected_id)) {
       # Use the new variable name in the filter
       game <- schedule_data %>% filter(game_id == selected_id)
-      if (nrow(game) > 0) {
+      # A picker that has been replaced by "no games" keeps its last value, so
+      # check the game belongs to what is selected now. Without this the page
+      # kept showing the previous stadium's game under the new one's name.
+      belongs <- nrow(game) > 0 && switch(input$selection_method,
+        stadium = game$Stadium[1] == input$selected_stadium,
+        team    = input$selected_team %in% c(game$Home_Team[1], game$Away_Team[1]),
+        week    = game$Week[1] == as.numeric(input$selected_week),
+        date    = isTRUE(game$game_date[1] == input$selected_date))
+      if (isTRUE(belongs)) {
         # THIS IS THE KEY FIX:
         # Ensure only the first row is ever returned. This prevents
         # multi-element vectors from being passed to the UI.
@@ -1176,7 +1533,7 @@ server <- function(input, output, session) {
           # --- END MODIFICATION ---
           
           p(style = "margin: 5px 0; color: #333;",
-            format(with_tz(game$game_datetime, game$TimeZone), "%B %d, %Y - %I:%M %p %Z"))
+            kickoff_text(game))
       )
     }
   })
@@ -1268,9 +1625,9 @@ server <- function(input, output, session) {
       scope      = "current",
       prefix     = "Current",
       temp       = if (has_obs) obs$tmpf else forecast$temperature[1],
-      wind       = if (has_obs) paste(round(obs$sknt * 1.15078), "mph")
+      wind       = if (has_obs && !is.na(obs$sknt)) paste(round(obs$sknt * 1.15078), "mph")
                    else if (has_fc) forecast$windSpeed[1] else "N/A",
-      wind_dir   = if (has_obs) "" else if (has_fc) forecast$windDirection[1] else "",
+      wind_dir   = if (has_obs && !is.na(obs$sknt)) "" else if (has_fc) forecast$windDirection[1] else "",
       precip     = if (has_fc) forecast$probabilityOfPrecipitation.value[1] else NA,
       conditions = if (has_fc) forecast$shortForecast[1] else NA_character_,
       station    = if (has_obs) obs$station else NA_character_,
@@ -1287,7 +1644,18 @@ server <- function(input, output, session) {
   # Output: Current weather alert (with LOCAL observation time)
   output$current_weather_alert <- renderUI({
     game <- selected_game()
-    req(game)
+    if (is.null(game)) {
+      # Nothing left to show for this choice: say so instead of a blank page
+      left <- schedule_data[schedule_data$game_date >= Sys.Date(), ]
+      none <- switch(input$selection_method,
+        stadium = !input$selected_stadium %in% left$Stadium,
+        team    = !input$selected_team %in% c(left$Home_Team, left$Away_Team),
+        date    = !isTRUE(input$selected_date %in% schedule_data$game_date), FALSE)
+      req(none)
+      return(div(class = "alert alert-info",
+                 if (nrow(left) == 0) "The regular season is over. Standings and playoff seeds are in the tabs below."
+                 else "No upcoming games for this selection. Pick another stadium, team or date on the left."))
+    }
 
     if (isTRUE(game$Dome)) {
       return(div(class = "weather-alert weather-green",
@@ -1312,8 +1680,7 @@ server <- function(input, output, session) {
                    p(strong("Feels like:"), paste0(fl, "°F"),
                      span(style = "color:#666;", if (fl < dc$temp) " (wind chill)" else " (heat index)")),
                  p(strong("Kickoff:"),
-                   format(with_tz(game$game_datetime, game$TimeZone),
-                          "%a %b %d, %I:%M %p %Z"))))
+                   kickoff_text(game, "%a %b %d", ", "))))
     }
 
     # No kickoff forecast available — say why rather than passing off today's
@@ -1582,7 +1949,7 @@ server <- function(input, output, session) {
       p(style = "margin: 5px 0 0 0;", 
         "Week ", game$Week, " • ", game$Stadium, ", ", game$City),
       p(style = "margin: 5px 0 0 0; font-size: 0.9em;",
-        em("Estimated: ", format(with_tz(game$game_datetime, game$TimeZone), "%B %d, %Y - %I:%M %p %Z")))
+        em("Kickoff: ", kickoff_text(game)))
     )
     
     if (isTRUE(game$Dome)) {
@@ -1599,7 +1966,7 @@ server <- function(input, output, session) {
       return(tagList(
         game_header,
         div(class = "alert alert-warning",
-            "Hourly forecast data not available. Showing 7-day outlook instead.")
+            "Hourly forecast data not available. See the 7-Day Outlook tab for this venue.")
       ))
     }
     
@@ -1675,7 +2042,7 @@ server <- function(input, output, session) {
         if (!is.null(wind_rel)) p(strong("Wind Angle:"),
                                   span(wind_rel$type, style = "font-weight: bold;"),
                                   paste0(" — ", wind_rel$desc)),
-        p(strong("Precipitation:"), paste0(kickoff$probabilityOfPrecipitation.value, "%")),
+        p(strong("Precipitation:"), if (is.na(kickoff$probabilityOfPrecipitation.value)) "N/A" else paste0(kickoff$probabilityOfPrecipitation.value, "%")),
         p(strong("Conditions:"), kickoff$shortForecast),
 
         hr(),
@@ -1914,7 +2281,7 @@ server <- function(input, output, session) {
     req(input$scores_week)
     sb <- fetch_espn_scoreboard(as.numeric(input$scores_week))
     if (identical(input$main_tabs, "Standings & Scores") &&
-        !is.null(sb) && any(sb$StatusName == "STATUS_IN_PROGRESS")) {
+        !is.null(sb) && any(sb$Live)) {
       invalidateLater(65000, session)
     }
     sb
@@ -1925,7 +2292,7 @@ server <- function(input, output, session) {
   overview_scores <- reactive({
     weather_refresh()
     sb <- fetch_espn_scoreboard(overview_week())
-    if (!is.null(sb) && any(sb$StatusName == "STATUS_IN_PROGRESS")) {
+    if (!is.null(sb) && any(sb$Live)) {
       invalidateLater(65000, session)
     }
     sb
@@ -1942,7 +2309,7 @@ server <- function(input, output, session) {
     wk <- as.numeric(input$scores_week)
     sb <- scoreboard_data()
     if (is.null(sb)) return(paste("Week", wk))
-    live <- sum(sb$StatusName == "STATUS_IN_PROGRESS")
+    live <- sum(sb$Live)
     done <- sum(sb$Completed)
     paste0("Week ", wk, " — ", done, " final · ", live, " in progress · ",
            nrow(sb) - done - live, " upcoming",
@@ -1961,7 +2328,7 @@ server <- function(input, output, session) {
         Matchup = paste0(Away, " @ ", Home),
         Score   = vapply(seq_len(n()), function(i) score_label(sb[i, , drop = FALSE]), ""),
         Status  = ifelse(Completed, "Final",
-                    ifelse(StatusName == "STATUS_IN_PROGRESS", paste("LIVE —", StatusDetail), StatusDetail)),
+                    ifelse(Live, paste("LIVE —", StatusDetail), StatusDetail)),
         Records = paste0(Away, " ", AwayRecord, "  ·  ", Home, " ", HomeRecord)
       ) %>%
       select(Matchup, Status, Score, Records) %>%
@@ -2112,6 +2479,251 @@ server <- function(input, output, session) {
     )
   })
 
+  # ---- Playoff Scenarios ----------------------------------------------------
+  # cancelOutput keeps what's on screen when another tab is open, so picks and
+  # odds are still there on the way back.
+  on_scenarios <- function() {
+    req(identical(input$main_tabs, "Playoff Scenarios"), cancelOutput = TRUE)
+  }
+
+  # Every game of the season, split into finished and still to play, plus the
+  # league table. NULL when ESPN can't be reached.
+  scenario_data <- reactive({
+    weather_refresh()
+    on_scenarios()
+    table <- fetch_espn_standings(2026)
+    games <- if (!is.null(table)) withProgress(
+      message = "Loading season results", value = 0,
+      fetch_season_games(sort(unique(schedule_data$Week)), function(f) setProgress(f)))
+    if (is.null(games)) return(NULL)
+    if (any(games$Live)) invalidateLater(65000, session)
+    remaining <- games[!games$Completed & !games$Cancelled, ]
+    list(table = table,
+         lg = list(team = table$Abbr, conf = table$Conference, div = table$Division),
+         done = games[games$Completed & !games$Cancelled, c("Away", "Home", "AwayScore", "HomeScore")],
+         remaining = remaining[order(remaining$Week, remaining$Kickoff), ])
+  })
+
+  # The next two weeks with games left can be picked. A reactiveVal only fires
+  # when the list itself changes, so a score update never resets the buttons.
+  pick_games <- reactiveVal(NULL)
+  observe({
+    sc <- scenario_data()
+    if (is.null(sc)) return()
+    r <- sc$remaining
+    wk <- head(sort(unique(r$Week)), 2)
+    g <- r[r$Week %in% wk, c("Week", "Away", "Home")]
+    rownames(g) <- NULL  # so an unchanged list compares as identical
+    pick_games(g)
+  })
+  pick_id <- function(away, home) paste0("pick_", away, "_", home)
+  picks <- reactiveVal(character(0))  # "home"/"away", named by pick_id
+  observeEvent(input$apply_picks, {
+    g <- pick_games(); req(g)
+    ids <- pick_id(g$Away, g$Home)
+    p <- vapply(ids, function(id) { v <- input[[id]]; if (is.null(v)) "none" else v }, "")
+    picks(p[p != "none"])
+  })
+  observeEvent(input$clear_picks, {
+    g <- pick_games(); req(g)
+    for (id in pick_id(g$Away, g$Home)) updateRadioButtons(session, id, selected = "none")
+    picks(character(0))
+  })
+
+  scenario <- reactive({
+    sc <- scenario_data()
+    if (is.null(sc)) return(NULL)
+    r <- sc$remaining
+    r$Pick <- unname(picks()[pick_id(r$Away, r$Home)])
+    sc$remaining <- r
+    sc$sim <- withProgress(message = "Playing out the season", value = 0.5,
+                           cached_simulation(sc$done, r, sc$lg))
+    sc
+  })
+
+  scenario_unavailable <- function() {
+    p("Scenarios unavailable — ESPN did not respond. Try again in a minute.", style = "color:#666;")
+  }
+  # Each club's next unplayed game: row in `remaining`, and in which simulated
+  # seasons the club wins it
+  next_game <- function(sc, i) {
+    tm <- sc$lg$team[i]; r <- sc$remaining
+    j <- which(r$Away == tm | r$Home == tm)
+    if (!length(j)) return(NULL)
+    j <- j[1]; at_home <- r$Home[j] == tm
+    list(j = j, won = sc$sim$home_win[, j] == at_home,
+         label = paste0("Wk ", r$Week[j], if (at_home) " vs " else " at ", if (at_home) r$Away[j] else r$Home[j]))
+  }
+  is_out <- function(row) identical(row$Clinch, "e")
+  is_in  <- function(row) !is.na(row$Clinch) && row$Clinch %in% c("x", "y", "z", "*")
+  record <- function(row) paste0(row$W, "-", row$L, if (isTRUE(row$T > 0)) paste0("-", row$T))
+
+  output$scenario_note <- renderUI({
+    on_scenarios()
+    sc <- scenario(); if (is.null(sc)) return(scenario_unavailable())
+    n <- sum(!is.na(sc$remaining$Pick))
+    if (nrow(sc$remaining) == 0) return(p(strong("The regular season is over. These are the final seeds.")))
+    p(if (n > 0) strong(sprintf("With your %d pick%s: ", n, if (n == 1) "" else "s"), style = "color:#004085;"),
+      sprintf("%d of 272 games left, played out %s times.", nrow(sc$remaining),
+              format(nrow(sc$sim$AFC), big.mark = ",")), style = "margin-bottom:10px;")
+  })
+
+  output$scenario_odds <- renderUI({
+    on_scenarios()
+    sc <- scenario(); if (is.null(sc)) return(NULL)
+    lg <- sc$lg; tb <- sc$table
+    idx <- which(lg$conf == input$scenario_conf)
+    odds <- lapply(c("playoffs", "division", "top"), function(goal)
+      vapply(idx, function(i) mean(sim_reached(sc$sim, lg, i, goal)), 0))
+    ord <- order(-odds[[1]], tb$SeedSort[idx])
+    out <- vapply(idx, function(i) is_out(tb[i, ]), TRUE)
+
+    td <- function(x, ...) tags$td(style = "padding:6px 8px; text-align:center; white-space:nowrap;", x, ...)
+    cell <- function(p, text = fmt_odds(p)) {   # shaded by how likely it is
+      tags$td(style = sprintf("padding:6px 8px; text-align:center; background:rgba(40,167,69,%.2f);",
+                              if (is.na(p)) 0 else 0.55 * p), text)
+    }
+    rows <- lapply(ord[!out[ord]], function(q) {
+      i <- idx[q]; row <- tb[i, ]
+      reached <- sim_reached(sc$sim, lg, i, "playoffs")
+      nx <- next_game(sc, i)
+      given <- function(when) if (is.null(nx) || !any(when)) NA else mean(reached[when])
+      clinched <- is_in(row)
+      tags$tr(style = "border-bottom:1px solid #eee;",
+        tags$td(style = "padding:6px 8px; white-space:nowrap;", strong(row$Team),
+                span(style = "color:#666; margin-left:6px;", record(row))),
+        td(if (row$SeedSort <= 7) paste0("#", row$Seed) else "—"),
+        cell(odds[[1]][q], if (clinched) "Clinched" else fmt_odds(odds[[1]][q])),
+        cell(odds[[2]][q], if (isTRUE(row$Clinch %in% c("z", "*"))) "Clinched" else fmt_odds(odds[[2]][q])),
+        cell(odds[[3]][q], if (identical(row$Clinch, "*")) "Clinched" else fmt_odds(odds[[3]][q])),
+        td(if (is.null(nx)) "—" else nx$label),
+        td(if (clinched) "in" else fmt_odds(given(nx$won))),
+        td(if (clinched) "in" else fmt_odds(given(!nx$won))))
+    })
+    hdr <- c("Team", "Seed now", "Playoffs", "Division", "#1 seed", "Next game", "If they win", "If they lose")
+    tagList(
+      div(style = "overflow-x:auto;",
+          tags$table(style = "width:100%;",
+            tags$thead(tags$tr(style = "border-bottom:2px solid #ddd;", lapply(seq_along(hdr), function(j)
+              tags$th(style = paste0("padding:6px 8px; color:#666;", if (j > 1) " text-align:center;"), hdr[j])))),
+            tags$tbody(rows))),
+      if (any(out)) p(style = "color:#666; margin-top:10px;", strong("Eliminated: "),
+                      paste(tb$Team[idx[out]], collapse = ", ")))
+  })
+
+  # Teams still alive, for the team picker. Filled once; the visitor's choice
+  # is kept when a result changes the list.
+  observe({
+    sc <- scenario_data(); if (is.null(sc)) return()
+    tb <- sc$table[!vapply(seq_len(nrow(sc$table)), function(i) is_out(sc$table[i, ]), TRUE), ]
+    tb <- tb[order(tb$Team), ]
+    now <- isolate(input$scenario_team)
+    # Open on a club whose season is on the line: the first one not yet clinched
+    bubble <- tb$Abbr[!vapply(seq_len(nrow(tb)), function(i) is_in(tb[i, ]), TRUE)]
+    bubble <- bubble[order(tb$SeedSort[match(bubble, tb$Abbr)] < 7)]
+    updateSelectInput(session, "scenario_team", choices = setNames(tb$Abbr, tb$Team),
+                      selected = if (isTRUE(now %in% tb$Abbr)) now else c(bubble, tb$Abbr)[1])
+  })
+
+  output$scenario_team_detail <- renderUI({
+    on_scenarios()
+    sc <- scenario(); if (is.null(sc)) return(NULL)
+    i <- match(input$scenario_team, sc$lg$team); req(!is.na(i))
+    row <- sc$table[i, ]; r <- sc$remaining
+    if (nrow(r) == 0) return(p("The regular season is over."))
+
+    # The goal still in doubt: getting in, then the division, then the bye
+    goals <- c(playoffs = "make the playoffs", division = "win the division", top = "take the #1 seed")
+    p_goal <- vapply(names(goals), function(gl) mean(sim_reached(sc$sim, sc$lg, i, gl)), 0)
+    open <- names(goals)[p_goal <= 0.99]
+    goal <- if (length(open)) open[1] else "top"
+    # A goal already out of reach isn't worth rooting for
+    if (p_goal[goal] < 0.005 && goal != "playoffs") goal <- names(which.min(abs(p_goal - 0.5)))
+    hit <- sim_reached(sc$sim, sc$lg, i, goal)
+
+    mine <- which(r$Away == row$Abbr | r$Home == row$Abbr)
+    won  <- vapply(mine, function(j) sc$sim$home_win[, j] == (r$Home[j] == row$Abbr), logical(length(hit)))
+    wins <- rowSums(matrix(won, nrow = length(hit)))
+    paths <- lapply(rev(seq(0, length(mine))), function(w) {
+      at <- wins == w
+      if (sum(at) < 20) return(NULL)
+      tags$li(strong(paste0("Finish ", w, "-", length(mine) - w, ": ")), fmt_odds(mean(hit[at])))
+    })
+
+    # Which other games next week move this club's odds most
+    wk <- r$Week[1]
+    others <- setdiff(which(r$Week == wk), mine)
+    swing <- lapply(others, function(j) {
+      hw <- sc$sim$home_win[, j]
+      if (min(sum(hw), sum(!hw)) < 200) return(NULL)   # picked, or too few to compare
+      d <- mean(hit[hw]) - mean(hit[!hw])
+      data.frame(root = if (d > 0) r$Home[j] else r$Away[j], over = if (d > 0) r$Away[j] else r$Home[j],
+                 good = max(mean(hit[hw]), mean(hit[!hw])), bad = min(mean(hit[hw]), mean(hit[!hw])))
+    })
+    swing <- do.call(rbind, swing)
+    if (!is.null(swing)) {
+      # Under 4 points is within what 4,000 seasons can tell apart from noise
+      swing <- swing[swing$good - swing$bad >= 0.04, ]
+      swing <- head(swing[order(swing$bad - swing$good), ], 6)
+    }
+
+    tagList(
+      p(strong(row$Team), paste0(" (", record(row), "): "), strong(fmt_odds(p_goal[goal])),
+        paste0(" to ", goals[goal], "."),
+        if (is_in(row)) " Already in the playoffs."),
+      if (length(mine)) tagList(
+        h5(strong(paste0("Their last ", length(mine), " game", if (length(mine) > 1) "s", ": ")),
+           paste(ifelse(r$Home[mine] == row$Abbr, paste("vs", r$Away[mine]), paste("at", r$Home[mine])), collapse = ", ")),
+        tags$ul(paths)),
+      h5(strong(paste0("Who to root for in Week ", wk))),
+      if (is.null(swing) || nrow(swing) == 0) {
+        p("No other game this week moves their odds much.", style = "color:#666;")
+      } else {
+        tags$ul(lapply(seq_len(nrow(swing)), function(q) with(swing[q, ],
+          tags$li(strong(root), paste0(" over ", over, ": ", fmt_odds(good), " if it happens, ", fmt_odds(bad), " if not")))))
+      })
+  })
+
+  output$scenario_picks <- renderUI({
+    on_scenarios()
+    g <- pick_games(); if (is.null(g)) return(NULL)
+    if (nrow(g) == 0) return(p("No games left to pick."))
+    tagList(lapply(unique(g$Week), function(wk) {
+      w <- g[g$Week == wk, ]
+      tagList(h4(paste("Week", wk)), fluidRow(lapply(seq_len(nrow(w)), function(q) {
+        id <- pick_id(w$Away[q], w$Home[q]); now <- isolate(input[[id]])
+        column(3, radioButtons(id, paste(w$Away[q], "@", w$Home[q]), inline = TRUE,
+                               choices = setNames(c("away", "none", "home"), c(w$Away[q], "Any", w$Home[q])),
+                               selected = if (is.null(now)) "none" else now))
+      })))
+    }))
+  })
+
+  output$scenario_bracket <- renderUI({
+    on_scenarios()
+    sc <- scenario(); if (is.null(sc)) return(NULL)
+    decided <- !anyNA(sc$remaining$Pick)       # every game played or picked
+    tb <- sc$table
+    if (!decided && !all(1:7 %in% tb$Seed)) return(p("The bracket appears once ESPN has seeded both conferences."))
+    card <- function(conf, color) {
+      s <- if (decided) sc$sim[[conf]][1, ] else {
+        ci <- which(tb$Conference == conf); ci[match(1:7, tb$Seed[ci])]
+      }
+      nm <- function(k) paste0("#", k, " ", tb$Team[s[k]])
+      game <- function(hi, lo) div(style = "border:1px solid #ddd; border-radius:4px; padding:8px 12px; margin-bottom:8px;",
+                                   div(strong(nm(hi))), div(nm(lo)))
+      column(6, h4(conf, style = paste0("color:", color, "; font-weight:700;")),
+             div(style = "border:1px solid #6f42c1; border-radius:4px; padding:8px 12px; margin-bottom:8px;",
+                 strong(nm(1)), span(" first-round bye", style = "color:#6f42c1;")),
+             game(2, 7), game(3, 6), game(4, 5))
+    }
+    tagList(
+      p(if (nrow(sc$remaining) == 0) "Final seeds. The higher seed is at home."
+        else if (decided) strong("The bracket your picks produce. The higher seed is at home.")
+        else "If the season ended today. Pick every remaining game above to see the bracket those results produce."),
+      fluidRow(card("AFC", "#c8102e"), card("NFC", "#013369")))
+  })
+
   # ---- Game Map -------------------------------------------------------------
   map_games <- reactive({
     req(identical(input$main_tabs, "Game Map"))
@@ -2244,6 +2856,11 @@ server <- function(input, output, session) {
   outputOptions(output, "game_map",                 suspendWhenHidden = FALSE)
   outputOptions(output, "map_caption",              suspendWhenHidden = FALSE)
   outputOptions(output, "map_footnote",             suspendWhenHidden = FALSE)
+  outputOptions(output, "scenario_note",            suspendWhenHidden = FALSE)
+  outputOptions(output, "scenario_odds",            suspendWhenHidden = FALSE)
+  outputOptions(output, "scenario_team_detail",     suspendWhenHidden = FALSE)
+  outputOptions(output, "scenario_picks",           suspendWhenHidden = FALSE)
+  outputOptions(output, "scenario_bracket",         suspendWhenHidden = FALSE)
 }
 
 # 7. RUN THE APPLICATION ----

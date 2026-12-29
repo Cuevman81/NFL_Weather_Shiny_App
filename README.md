@@ -30,6 +30,7 @@ Key Features
     -   **Game Analysis:** A dedicated view of the conditions before, during, and after a selected game, including the custom Kicking, Passing, and Rush Advantage scores.
     -   **Week Overview:** A master table of every game for a given week, with the ability to filter out games played in domes. It follows whichever game you have selected, so it always describes the same week as the rest of the dashboard. Once a game kicks off, its score and status appear in the row.
     -   **Standings & Scores:** Live scoreboard, playoff picture, and standings by division or conference — detailed below.
+    -   **Playoff Scenarios:** Playoff odds, what each team needs, and a pick-the-winners tool — detailed below.
     -   **Game Map:** Every game for the week mapped at its stadium, coloured by weather impact or broadcast network.
 *   **Domes and International Venues Handled Explicitly:** Indoor stadiums are flagged and skip weather lookups entirely. The 2026 slate includes nine games outside the United States (Melbourne, Rio de Janeiro, London ×3, Paris, Madrid, Munich, and Mexico City); these sit outside National Weather Service coverage and are labelled as such instead of showing a misleading forecast.
 
@@ -60,6 +61,18 @@ While at least one game is in progress *and* this tab is open, the scoreboard re
 Records are requested for the regular season only, so preseason results never leak into the standings.
 
 **Week selector.** The scoreboard, standings and map have their own week picker that opens on the week actually being played. It is deliberately independent of the game you have selected in the sidebar — otherwise browsing a future home game on a Sunday would hide that day's live slate.
+
+Playoff Scenarios Tab
+---------------------
+
+What the remaining games mean for each team. The rest of the season is played out 4,000 times from the current standings.
+
+- **Playoff Odds:** each team's chance of making the playoffs, winning its division and taking the #1 seed, and how that changes if it wins or loses its next game. Clinched and eliminated teams come from ESPN.
+- **What a Team Needs:** the odds for each way a team can finish, and which of this week's other games to root for.
+- **Pick the Winners:** choose results for the next two weeks and see the odds move. Pick every remaining game (from Week 17 on) to get the exact bracket those results produce.
+- **Wild Card Round:** the matchups if the season ended today, or from your picks.
+
+**How it works.** Seeding follows the NFL's published tiebreakers. The code's seeds match ESPN's for all 32 teams at the end of every season from 2020 to 2025. Each game's odds come from season point margin and home field, fitted on 2015–2025 results. The model doesn't know about injuries or teams resting starters, and ties are not simulated, so treat the odds as a guide, not a betting line.
 
 Game Map Tab
 ------------
@@ -128,6 +141,7 @@ Repository Contents
 | `nfl_schedule_2026.csv` | Base schedule — input to the builder |
 | `nfl_schedule_2026_detailed.csv` | Builder output — read by both apps |
 | `tests/server_tests.R` | Runs the real `server()` through `shiny::testServer` with a faked clock and stubbed NWS/IEM/ESPN replies, in UTC like shinyapps.io. No network needed: `TZ=UTC Rscript --vanilla tests/server_tests.R` |
+| `tests/playoff_tests.R` | Checks the tiebreakers against ESPN's seeds for 2020–2026, plus the simulation, live schedule and scenarios tab. Results in `tests/fixtures/` come from [nflverse](https://github.com/nflverse/nfldata) and ESPN. Same command, no network |
 
 Only `NFL_Weather_app.R` and `nfl_schedule_2026_detailed.csv` are deployed. When games change, edit `nfl_schedule_2026.csv` and re-run the builder.
 
